@@ -18,6 +18,26 @@ import {
 
 export type PurchaseNetwork = "testnet" | "mainnet";
 
+export type PurchaseInclusionOutcome = "SUCCESS" | "FAILED" | "UNKNOWN";
+
+/**
+ * Raised when a signed purchase reached Soroban RPC and has a hash, but the
+ * network has not included it yet. The hash must be kept so confirmation can
+ * be retried without signing a second purchase.
+ */
+export class PurchaseNotConfirmedError extends Error {
+  readonly hash: string;
+
+  constructor(
+    hash: string,
+    message = `The network has not included transaction ${hash} yet. Wait for it to confirm, then try again.`,
+  ) {
+    super(message);
+    this.name = "PurchaseNotConfirmedError";
+    this.hash = hash;
+  }
+}
+
 /** How many times submission is polled for inclusion before giving up. */
 const GET_TRANSACTION_ATTEMPTS = 10;
 const GET_TRANSACTION_DELAY_MS = 1000;
@@ -43,7 +63,7 @@ function sleep(ms: number): Promise<void> {
 async function waitForTransaction(
   server: InstanceType<typeof SorobanRpc.Server>,
   hash: string,
-): Promise<"SUCCESS" | "FAILED" | "UNKNOWN"> {
+): Promise<PurchaseInclusionOutcome> {
   for (let attempt = 0; attempt < GET_TRANSACTION_ATTEMPTS; attempt += 1) {
     const response = await server.getTransaction(hash);
     if (response.status === SorobanRpc.Api.GetTransactionStatus.SUCCESS) {
@@ -57,6 +77,26 @@ async function waitForTransaction(
   return "UNKNOWN";
 }
 
+function createServer(
+  network: PurchaseNetwork,
+): InstanceType<typeof SorobanRpc.Server> {
+  const rpcUrl = purchaseRpcUrl(network);
+  return new SorobanRpc.Server(rpcUrl, {
+    allowHttp: rpcUrl.startsWith("http://"),
+  });
+}
+
+/**
+ * Re-checks whether an already submitted transaction is included on-chain.
+ * Used to retry confirmation for a hash without preparing or signing again.
+ */
+export async function checkTransactionInclusion(
+  hash: string,
+  network: PurchaseNetwork,
+): Promise<PurchaseInclusionOutcome> {
+  return waitForTransaction(createServer(network), hash);
+}
+
 /**
  * Submits a signed share purchase to Soroban RPC and waits until it is
  * included on-chain. Returns the real transaction hash the API confirms with.
@@ -68,10 +108,7 @@ export async function submitSignedPurchase(
   signedXdr: string,
   network: PurchaseNetwork,
 ): Promise<{ hash: string }> {
-  const rpcUrl = purchaseRpcUrl(network);
-  const server = new SorobanRpc.Server(rpcUrl, {
-    allowHttp: rpcUrl.startsWith("http://"),
-  });
+  const server = createServer(network);
   const signedTransaction = TransactionBuilder.fromXDR(
     signedXdr,
     purchaseNetworkPassphrase(network),
@@ -98,9 +135,7 @@ export async function submitSignedPurchase(
     );
   }
   if (outcome === "UNKNOWN") {
-    throw new Error(
-      `The network has not included transaction ${hash} yet. Wait for it to confirm, then try again.`,
-    );
+    throw new PurchaseNotConfirmedError(hash);
   }
 
   return { hash };

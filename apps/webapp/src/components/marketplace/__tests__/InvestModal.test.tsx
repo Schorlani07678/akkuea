@@ -7,7 +7,13 @@ import type {
   ImgHTMLAttributes,
   ReactNode,
 } from "react";
-import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+} from "@testing-library/react";
 import type { PropertyInfo } from "@akkuea/shared";
 import { PROPERTY_IMAGE_PLACEHOLDER } from "@/components/marketplace/marketplace.utils";
 import { propertyApi } from "@/services/api/properties";
@@ -16,6 +22,20 @@ const UNSIGNED_XDR = "AAAA-UNSIGNED-PURCHASE-XDR";
 const SIGNED_XDR = "AAAA-SIGNED-PURCHASE-XDR";
 const TX_HASH = "c".repeat(64);
 const BUYER = "GDB6EXAMPLEWALLETADDRESS1234567890123456789012345678901234";
+
+type PreparedPurchase = Awaited<
+  ReturnType<typeof propertyApi.prepareBuyShares>
+>;
+
+class MockPurchaseNotConfirmedError extends Error {
+  readonly hash: string;
+
+  constructor(hash: string, message?: string) {
+    super(message ?? `The network has not included transaction ${hash} yet.`);
+    this.name = "PurchaseNotConfirmedError";
+    this.hash = hash;
+  }
+}
 
 /** Records every step of the purchase flow, in the order it happened. */
 const flowOrder: string[] = [];
@@ -43,6 +63,12 @@ const submitSignedPurchaseMock = mock(() => {
   flowOrder.push("submit");
   return Promise.resolve({ hash: TX_HASH });
 });
+const checkTransactionInclusionMock = mock<
+  () => Promise<"SUCCESS" | "FAILED" | "UNKNOWN">
+>(() => {
+  flowOrder.push("check");
+  return Promise.resolve("SUCCESS");
+});
 
 const originalPrepareBuyShares = propertyApi.prepareBuyShares;
 const originalConfirmBuyShares = propertyApi.confirmBuyShares;
@@ -56,6 +82,8 @@ mock.module("@/services/api/properties", () => ({
 }));
 
 mock.module("@/services/marketplace/purchase", () => ({
+  PurchaseNotConfirmedError: MockPurchaseNotConfirmedError,
+  checkTransactionInclusion: checkTransactionInclusionMock,
   purchaseNetworkPassphrase: () => "Test SDF Network ; September 2015",
   submitSignedPurchase: submitSignedPurchaseMock,
 }));
@@ -175,6 +203,11 @@ describe("InvestModal", () => {
     submitSignedPurchaseMock.mockImplementation(() => {
       flowOrder.push("submit");
       return Promise.resolve({ hash: TX_HASH });
+    });
+    checkTransactionInclusionMock.mockReset();
+    checkTransactionInclusionMock.mockImplementation(() => {
+      flowOrder.push("check");
+      return Promise.resolve("SUCCESS");
     });
   });
 
@@ -355,5 +388,238 @@ describe("InvestModal", () => {
     expect(signTransactionMock).toHaveBeenCalledTimes(1);
     expect(confirmBuySharesMock).not.toHaveBeenCalled();
     expect(view.queryByText(/Transaction submitted/i)).toBeNull();
+  });
+
+  it("retries confirmation after a failure without buying again", async () => {
+    let confirmAttempts = 0;
+    confirmBuySharesMock.mockImplementation(() => {
+      flowOrder.push("confirm");
+      confirmAttempts += 1;
+      if (confirmAttempts === 1) {
+        return Promise.reject(new Error("API unavailable"));
+      }
+      return Promise.resolve({ transactionHash: TX_HASH, newBalance: 12 });
+    });
+
+    const view = render(
+      <InvestModal
+        property={property}
+        isOpen
+        onClose={() => {}}
+        isConnected
+        walletAddress={BUYER}
+        onConnectWallet={() => Promise.resolve()}
+      />,
+    );
+
+    fireEvent.click(view.getByRole("button", { name: /Confirm Investment/i }));
+
+    await waitFor(() => {
+      expect(
+        view.queryByRole("button", { name: /Retry confirmation/i }),
+      ).not.toBeNull();
+    });
+    expect(view.queryByText(TX_HASH)).not.toBeNull();
+    expect(view.queryByText(/API unavailable/i)).not.toBeNull();
+
+    fireEvent.click(view.getByRole("button", { name: /Retry confirmation/i }));
+
+    await waitFor(() => {
+      expect(view.queryByText(/Transaction submitted/i)).not.toBeNull();
+    });
+
+    expect(flowOrder).toEqual([
+      "prepare",
+      "sign",
+      "submit",
+      "confirm",
+      "confirm",
+    ]);
+    expect(prepareBuySharesMock).toHaveBeenCalledTimes(1);
+    expect(signTransactionMock).toHaveBeenCalledTimes(1);
+    expect(submitSignedPurchaseMock).toHaveBeenCalledTimes(1);
+    expect(confirmBuySharesMock).toHaveBeenCalledTimes(2);
+    expect(confirmBuySharesMock).toHaveBeenLastCalledWith(
+      property.id,
+      TX_HASH,
+      BUYER,
+    );
+  });
+
+  it("shows the hash for a pending transaction and retries only confirmation", async () => {
+    submitSignedPurchaseMock.mockImplementation(() => {
+      flowOrder.push("submit");
+      return Promise.reject(new MockPurchaseNotConfirmedError(TX_HASH));
+    });
+
+    const view = render(
+      <InvestModal
+        property={property}
+        isOpen
+        onClose={() => {}}
+        isConnected
+        walletAddress={BUYER}
+        onConnectWallet={() => Promise.resolve()}
+      />,
+    );
+
+    fireEvent.click(view.getByRole("button", { name: /Confirm Investment/i }));
+
+    await waitFor(() => {
+      expect(
+        view.queryByRole("button", { name: /Retry confirmation/i }),
+      ).not.toBeNull();
+    });
+    expect(view.queryByText(TX_HASH)).not.toBeNull();
+    expect(view.queryByText(/has not included transaction/i)).not.toBeNull();
+
+    fireEvent.click(view.getByRole("button", { name: /Retry confirmation/i }));
+
+    await waitFor(() => {
+      expect(view.queryByText(/Transaction submitted/i)).not.toBeNull();
+    });
+
+    expect(flowOrder).toEqual([
+      "prepare",
+      "sign",
+      "submit",
+      "check",
+      "confirm",
+    ]);
+    expect(prepareBuySharesMock).toHaveBeenCalledTimes(1);
+    expect(signTransactionMock).toHaveBeenCalledTimes(1);
+    expect(submitSignedPurchaseMock).toHaveBeenCalledTimes(1);
+    expect(checkTransactionInclusionMock).toHaveBeenCalledWith(
+      TX_HASH,
+      "testnet",
+    );
+    expect(confirmBuySharesMock).toHaveBeenCalledWith(
+      property.id,
+      TX_HASH,
+      BUYER,
+    );
+  });
+
+  it("keeps the pending hash when the inclusion recheck is still unknown", async () => {
+    submitSignedPurchaseMock.mockImplementation(() => {
+      flowOrder.push("submit");
+      return Promise.reject(new MockPurchaseNotConfirmedError(TX_HASH));
+    });
+    checkTransactionInclusionMock.mockImplementation(() => {
+      flowOrder.push("check");
+      return Promise.resolve("UNKNOWN");
+    });
+
+    const view = render(
+      <InvestModal
+        property={property}
+        isOpen
+        onClose={() => {}}
+        isConnected
+        walletAddress={BUYER}
+        onConnectWallet={() => Promise.resolve()}
+      />,
+    );
+
+    fireEvent.click(view.getByRole("button", { name: /Confirm Investment/i }));
+    await waitFor(() => {
+      expect(
+        view.queryByRole("button", { name: /Retry confirmation/i }),
+      ).not.toBeNull();
+    });
+    fireEvent.click(view.getByRole("button", { name: /Retry confirmation/i }));
+
+    await waitFor(() => {
+      expect(checkTransactionInclusionMock).toHaveBeenCalledTimes(1);
+    });
+    expect(view.queryByText(TX_HASH)).not.toBeNull();
+    expect(confirmBuySharesMock).not.toHaveBeenCalled();
+    expect(prepareBuySharesMock).toHaveBeenCalledTimes(1);
+    expect(signTransactionMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves a pending confirmation when the same property modal is reopened", async () => {
+    confirmBuySharesMock.mockImplementation(() => {
+      flowOrder.push("confirm");
+      return Promise.reject(new Error("API unavailable"));
+    });
+
+    const renderModal = (isOpen: boolean) => (
+      <InvestModal
+        property={property}
+        isOpen={isOpen}
+        onClose={() => {}}
+        isConnected
+        walletAddress={BUYER}
+        onConnectWallet={() => Promise.resolve()}
+      />
+    );
+    const view = render(renderModal(true));
+
+    fireEvent.click(view.getByRole("button", { name: /Confirm Investment/i }));
+    await waitFor(() => {
+      expect(
+        view.queryByRole("button", { name: /Retry confirmation/i }),
+      ).not.toBeNull();
+    });
+
+    view.rerender(renderModal(false));
+    view.rerender(renderModal(true));
+
+    expect(
+      view.queryByRole("button", { name: /Retry confirmation/i }),
+    ).not.toBeNull();
+    expect(view.queryByText(TX_HASH)).not.toBeNull();
+    expect(
+      view.queryByRole("button", { name: /Confirm Investment/i }),
+    ).toBeNull();
+  });
+
+  it("does not close on Escape or backdrop click while submission is in flight", async () => {
+    let resolvePrepare: ((value: PreparedPurchase) => void) | null = null;
+    prepareBuySharesMock.mockImplementation(() => {
+      flowOrder.push("prepare");
+      return new Promise<PreparedPurchase>((resolve) => {
+        resolvePrepare = resolve;
+      });
+    });
+    const onClose = mock(() => {});
+
+    const view = render(
+      <InvestModal
+        property={property}
+        isOpen
+        onClose={onClose}
+        isConnected
+        walletAddress={BUYER}
+        onConnectWallet={() => Promise.resolve()}
+      />,
+    );
+
+    fireEvent.click(view.getByRole("button", { name: /Confirm Investment/i }));
+    await waitFor(() => {
+      expect(prepareBuySharesMock).toHaveBeenCalledTimes(1);
+    });
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    const backdrop = view.container.querySelector(
+      "[aria-hidden='true'].backdrop-blur-sm",
+    );
+    expect(backdrop).not.toBeNull();
+    fireEvent.click(backdrop!);
+
+    expect(onClose).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolvePrepare?.({
+        xdr: UNSIGNED_XDR,
+        contractId: "CBFQV2RY5VHVFU3HT2I72FLXWY5YNZC37LWJSOZQCX45B76NBO4YZHM4",
+        sorobanPropertyId: "42",
+        shares: 3,
+        paymentToken:
+          "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+        totalAmount: "300.0000000",
+      });
+    });
   });
 });
