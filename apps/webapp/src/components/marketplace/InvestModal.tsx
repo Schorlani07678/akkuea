@@ -4,6 +4,7 @@ import { useMemo, useState } from "react";
 import {
   ArrowRight,
   CheckCircle2,
+  Clock,
   ExternalLink,
   Lock,
   Wallet,
@@ -20,6 +21,8 @@ import { useWallet } from "@/components/auth/hooks";
 import { PropertyImage } from "@/components/property/PropertyImage";
 import { propertyApi } from "@/services/api/properties";
 import {
+  checkTransactionInclusion,
+  PurchaseNotConfirmedError,
   purchaseNetworkPassphrase,
   submitSignedPurchase,
 } from "@/services/marketplace/purchase";
@@ -33,6 +36,12 @@ export interface InvestModalProps {
   walletAddress?: string | null;
   onConnectWallet: () => Promise<void> | void;
   onInvestmentSuccess?: () => void;
+}
+
+interface PendingTransaction {
+  propertyId: string;
+  hash: string;
+  inclusionPending: boolean;
 }
 
 function shortenTxHash(hash: string): string {
@@ -58,6 +67,7 @@ export function InvestModal({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [txHash, setTxHash] = useState<string | null>(null);
+  const [pendingTx, setPendingTx] = useState<PendingTransaction | null>(null);
 
   // Reset form when the modal opens or the property changes.
   // Adjust state during render (React-recommended) instead of an effect to
@@ -70,11 +80,18 @@ export function InvestModal({
       setTokens(1);
       setPaymentMethod("usdc");
       setIsSubmitting(false);
-      setError(null);
       setTxHash(null);
+      // Keep an outstanding confirmation for the same property so reopening
+      // the modal does not turn it back into a fresh purchase form.
+      if (pendingTx?.propertyId !== property.id) {
+        setPendingTx(null);
+        setError(null);
+      }
     }
   }
 
+  const activePendingTx =
+    pendingTx?.propertyId === property.id ? pendingTx : null;
   const maxTokens = property.availableShares;
   const pricePerToken = parseFloat(property.pricePerShare);
   const totalCost = tokens * pricePerToken;
@@ -119,14 +136,30 @@ export function InvestModal({
       //    that was never submitted.
       const { hash } = await submitSignedPurchase(signedXdr, network);
 
+      // Keep the hash before confirming. From here the purchase is on-chain
+      // and must never be prepared or signed again.
+      setPendingTx({
+        propertyId: property.id,
+        hash,
+        inclusionPending: false,
+      });
+
       // 4. The API re-loads the transaction from Soroban RPC, verifies the
       //    contract, function, buyer, amount and SharePurchase event, and only
       //    then records the purchase.
       await propertyApi.confirmBuyShares(property.id, hash, walletAddress);
 
+      setPendingTx(null);
       setTxHash(hash);
       onInvestmentSuccess?.();
     } catch (submissionError) {
+      if (submissionError instanceof PurchaseNotConfirmedError) {
+        setPendingTx({
+          propertyId: property.id,
+          hash: submissionError.hash,
+          inclusionPending: true,
+        });
+      }
       setError(
         submissionError instanceof Error
           ? submissionError.message
@@ -137,10 +170,78 @@ export function InvestModal({
     }
   }
 
+  async function handleRetryConfirmation() {
+    if (!activePendingTx) {
+      return;
+    }
+
+    if (!walletAddress) {
+      await onConnectWallet();
+      return;
+    }
+
+    setIsSubmitting(true);
+    setError(null);
+
+    try {
+      if (activePendingTx.inclusionPending) {
+        const outcome = await checkTransactionInclusion(
+          activePendingTx.hash,
+          network,
+        );
+        if (outcome === "FAILED") {
+          throw new Error(
+            `The transaction failed on-chain, so the purchase was not recorded. Check ${activePendingTx.hash} in the explorer before trying again.`,
+          );
+        }
+        if (outcome === "UNKNOWN") {
+          throw new PurchaseNotConfirmedError(activePendingTx.hash);
+        }
+        setPendingTx({
+          propertyId: activePendingTx.propertyId,
+          hash: activePendingTx.hash,
+          inclusionPending: false,
+        });
+      }
+
+      await propertyApi.confirmBuyShares(
+        property.id,
+        activePendingTx.hash,
+        walletAddress,
+      );
+
+      setPendingTx(null);
+      setTxHash(activePendingTx.hash);
+      onInvestmentSuccess?.();
+    } catch (confirmationError) {
+      if (confirmationError instanceof PurchaseNotConfirmedError) {
+        setPendingTx({
+          propertyId: activePendingTx.propertyId,
+          hash: confirmationError.hash,
+          inclusionPending: true,
+        });
+      }
+      setError(
+        confirmationError instanceof Error
+          ? confirmationError.message
+          : "We couldn't confirm the transaction. Please try again.",
+      );
+    } finally {
+      setIsSubmitting(false);
+    }
+  }
+
+  function handleRequestClose() {
+    if (isSubmitting) {
+      return;
+    }
+    onClose();
+  }
+
   return (
     <Modal
       isOpen={isOpen}
-      onClose={onClose}
+      onClose={handleRequestClose}
       title="Invest in Property"
       size="lg"
     >
@@ -170,6 +271,59 @@ export function InvestModal({
           <Button className="w-full" onClick={onClose}>
             Close
           </Button>
+        </div>
+      ) : activePendingTx ? (
+        <div className="flex flex-col items-center gap-4 py-6 text-center">
+          <div className="flex h-14 w-14 items-center justify-center rounded-full border border-[#ff3e00]/30 bg-[#ff3e00]/10">
+            <Clock className="h-7 w-7 text-[#ff3e00]" />
+          </div>
+          <div className="space-y-2">
+            <p className="text-base font-semibold text-white">
+              Awaiting confirmation
+            </p>
+            <p className="text-sm text-neutral-400">
+              Your transaction for {property.name} was submitted. Retry
+              confirmation to record your investment without buying again.
+            </p>
+          </div>
+          <a
+            href={getExplorerUrl(network, "tx", activePendingTx.hash)}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex max-w-full items-center gap-1.5 break-all text-xs font-mono text-[#ff3e00] hover:underline"
+          >
+            {activePendingTx.hash}
+            <ExternalLink className="h-3 w-3 shrink-0" />
+          </a>
+          {error && (
+            <div
+              className="w-full rounded-lg border border-red-400/50 bg-red-950/70 p-3 text-left text-sm text-red-100"
+              role="alert"
+              aria-live="assertive"
+            >
+              {error}
+            </div>
+          )}
+          <div className="flex w-full gap-3">
+            <Button
+              variant="outline"
+              className="flex-1"
+              onClick={onClose}
+              disabled={isSubmitting}
+            >
+              Close
+            </Button>
+            <Button
+              className="flex-1"
+              isSecure
+              isLoading={isSubmitting}
+              disabled={isSubmitting}
+              onClick={() => void handleRetryConfirmation()}
+              rightIcon={<ArrowRight className="h-4 w-4" />}
+            >
+              Retry confirmation
+            </Button>
+          </div>
         </div>
       ) : (
         <div className="space-y-6">
